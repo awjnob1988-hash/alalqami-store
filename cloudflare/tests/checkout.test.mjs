@@ -38,6 +38,7 @@ async function setup(bindings = {}) {
   await db.batch(sqlStatements(migration).map(s => db.prepare(s)));
   await db.batch(sqlStatements(deliveryMigration).map(s => db.prepare(s)));
   await db.batch(sqlStatements(reportsMigration).map(s => db.prepare(s)));
+  await db.batch(sqlStatements(await readFile(new URL('../migrations/0004_product_short_description.sql',import.meta.url),'utf8')).map(s=>db.prepare(s)));
   async function request(path, method = 'GET', body, cookie) {
     const r = await mf.dispatchFetch(origin + path, {
       method,
@@ -487,4 +488,24 @@ test('cart coupon uses server totals and restores full price on failure',async()
  assert.equal(sandbox.document.querySelector('#aq-cart-discount').textContent,'− 1000 د.ع');
  fail=true;await sandbox.aqCartQuote();assert.equal(sandbox.document.querySelector('#aq-cart-final').textContent,'16000 د.ع');assert.equal(sandbox.aqCoupon,'');
  }finally{dom.window.close()}
+});
+
+
+test('independent short description and persistent ad motion settings',async t=>{
+ const app=await setup();t.after(()=>app.mf.dispose());
+ const product={name:'منتج اختبار',product_type:'RO',category:'systems',brand:'',description:'الوصف التفصيلي',short_description:'النبذة',images:[],price:10000,sale_price:null,active:1};
+ assert.equal((await app.admin('/products/test-product','PUT',product)).status,200);
+ let p=(await app.request('/api/catalog')).json.products.find(p=>p.id==='test-product');
+ assert.equal(p.description,'الوصف التفصيلي');assert.equal(p.short_description,'النبذة');
+ const {short_description,...legacy}=product;assert.equal((await app.admin('/products/test-product','PUT',legacy)).status,200);
+ p=(await app.request('/api/catalog')).json.products.find(p=>p.id==='test-product');assert.equal(p.short_description,'النبذة');
+ assert.equal((await app.admin('/products/test-product','PUT',{...product,short_description:''})).status,200);
+ p=(await app.request('/api/catalog')).json.products.find(p=>p.id==='test-product');assert.equal(p.short_description,'');assert.equal(p.description,'الوصف التفصيلي');
+ const motion={autoplay:false,seconds:8,effect:'slide'};
+ assert.equal((await app.request('/api/admin/ads/settings','PUT',motion)).status,401);
+ assert.equal((await app.admin('/ads/settings','PUT',motion)).status,200);
+ assert.deepEqual((await app.admin('/ads')).json.motion,motion);
+ assert.deepEqual((await app.request('/api/site')).json.site.ads_motion,motion);
+ assert.equal((await app.admin('/ads/settings','PUT',{...motion,seconds:0})).status,400);
+ assert.deepEqual((await app.request('/api/site')).json.site.ads_motion,motion);
 });
