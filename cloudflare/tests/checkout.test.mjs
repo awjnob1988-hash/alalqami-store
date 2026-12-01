@@ -441,3 +441,50 @@ test('storefront retries a lost order response with the same key and keeps a rec
   assert.match(vm.runInContext('latestSuccess.whatsapp', sandbox), /^https:\/\/wa.me\//);
   assert.equal(memory.size, 0);
 });
+
+
+test('image-only advertising: authenticated changes persist, hidden items stay private and deleted product links are safe', async t => {
+ const app=await setup();t.after(()=>app.mf.dispose());
+ const imageId='12345678-1234-4234-8234-123456789abc',image=origin+'/media/'+imageId;
+ await app.db.prepare("INSERT INTO media(id,mime,data) VALUES(?,?,?)").bind(imageId,'image/png','aGVsbG8=').run();
+ await app.db.prepare("INSERT INTO products(id,name,category,price,active) VALUES('hidden-product','Hidden','filters',2000,0)").run();
+ const ads=[{image,type:'products',ids:['test-product','hidden-product'],category:'',enabled:true},{image,type:'category',ids:[],category:'filters',enabled:false}];
+ assert.equal((await app.request('/api/admin/ads','PUT',{ads})).status,401);
+ assert.equal((await app.admin('/ads','PUT',{ads})).status,200);
+ assert.equal((await app.admin('/ads')).json.ads.length,2);
+ const site=(await app.request('/api/site')).json.site;
+ assert.equal(site.ads.length,1);assert.deepEqual(site.ads[0].ids,['test-product']);
+ assert.equal((await app.admin('/ads','PUT',{ads:[{...ads[0],image:'https://example.com/ad.png'}]})).status,400);
+ assert.equal((await app.admin('/ads')).json.ads.length,2);
+ await app.db.prepare("DELETE FROM products WHERE id='test-product'").run();
+ const publicAd=(await app.request('/api/site')).json.site.ads[0];
+ assert.equal(publicAd.type,'none');assert.deepEqual(publicAd.ids,[]);
+ assert.equal((await app.admin('/ads','PUT',{ads:[]})).status,200);
+ assert.deepEqual((await app.request('/api/site')).json.site.ads,[]);
+});
+
+test('storefront banner renders only uploaded images and keeps empty space',()=>{
+ const begin=storefront.indexOf('function aqBannerMarkup()'),end=storefront.indexOf('function aqInitBanner()');
+ const sandbox={alqamiSiteSettings:{ads:[]},escapeHTML:s=>String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;')};
+ vm.createContext(sandbox);vm.runInContext(storefront.slice(begin,end),sandbox);
+ const empty=sandbox.aqBannerMarkup();assert.match(empty,/aq-banner-frame/);assert.doesNotMatch(empty,/<img/);
+ const image=origin+'/media/12345678-1234-4234-8234-123456789abc';
+ sandbox.alqamiSiteSettings.ads=[{image,enabled:true,type:'products',ids:['one','two']},{image,enabled:true,type:'category',category:'filters'},{image,enabled:false,type:'none'}];
+ const dom=new JSDOM(sandbox.aqBannerMarkup());try{
+ assert.equal(dom.window.document.querySelectorAll('.aq-banner-slide img').length,2);
+ assert.equal(dom.window.document.querySelector('.aq-banner-slide a').getAttribute('href'),'#/shop?ids=one%2Ctwo');
+ assert.equal(dom.window.document.querySelectorAll('.aq-banner-slide a')[1].getAttribute('href'),'#/shop?category=filters');
+ }finally{dom.window.close()}
+});
+
+test('cart coupon uses server totals and restores full price on failure',async()=>{
+ const begin=storefront.indexOf('async function aqCartQuote()'),end=storefront.indexOf("document.addEventListener('input',e=>{if(e.target.id==='coupon-code')",begin);
+ const dom=new JSDOM('<div id="aq-cart-coupon-status"></div><strong id="aq-cart-final"></strong><strong id="aq-cart-discount"></strong>');
+ let fail=false;
+ const sandbox={document:dom.window.document,aqQuoteVersion:0,aqCoupon:'TEST',formatPrice:String,cartTotal:()=>10000,ALQAMI_DELIVERY_FEE:6000,cartItems:()=>[{p:{id:'test-product'},q:1}],alqamiFetch:async()=>{if(fail)throw Error('expired');return{quote:{coupon_discount:1000,total:15000}}}};
+ vm.createContext(sandbox);vm.runInContext(storefront.slice(begin,end),sandbox);
+ try{await sandbox.aqCartQuote();assert.equal(sandbox.document.querySelector('#aq-cart-final').textContent,'15000 د.ع');
+ assert.equal(sandbox.document.querySelector('#aq-cart-discount').textContent,'− 1000 د.ع');
+ fail=true;await sandbox.aqCartQuote();assert.equal(sandbox.document.querySelector('#aq-cart-final').textContent,'16000 د.ع');assert.equal(sandbox.aqCoupon,'');
+ }finally{dom.window.close()}
+});
